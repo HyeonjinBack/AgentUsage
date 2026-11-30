@@ -107,7 +107,7 @@ public actor DirectQuotaService {
                home.standardizedFileURL == FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude").standardizedFileURL {
                 throw QuotaError.connectionRequired
             }
-            credential = try credentialLoader.read(provider: provider, locations: locations, allowPrompt: allowKeychainPrompt)
+            credential = try await loadCredential(provider: provider, locations: locations, allowPrompt: allowKeychainPrompt)
             try Task.checkCancellation()
             guard credential.expiresAt.map({ $0 > Date() }) ?? true else { throw QuotaError.expiredLogin }
             if provider == .claude { credentials[key] = credential }
@@ -116,6 +116,16 @@ public actor DirectQuotaService {
         catch let error as QuotaError {
             if [.expiredLogin, .login, .scope].contains(error) { credentials[key] = nil }
             throw error
+        }
+    }
+    // A Keychain authorization prompt blocks SecItemCopyMatching until the user answers.
+    // Run it off the actor (and off the cooperative pool) so other providers keep refreshing.
+    private func loadCredential(provider: Provider, locations: CredentialLocations, allowPrompt: Bool) async throws -> OAuthCredential {
+        let loader = credentialLoader
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(with: Result { try loader.read(provider: provider, locations: locations, allowPrompt: allowPrompt) })
+            }
         }
     }
     func fetch(provider: Provider, credential: OAuthCredential) async throws -> QuotaSnapshot {
@@ -154,7 +164,7 @@ public actor DirectQuotaService {
         request.httpMethod = "GET"
         request.setValue("Bearer \(credential.accessToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("AgentMeter/0.2.8", forHTTPHeaderField: "User-Agent")
+        request.setValue("AgentMeter/0.2.9", forHTTPHeaderField: "User-Agent")
         if provider == .codex, let account = credential.accountID { request.setValue(account, forHTTPHeaderField: "ChatGPT-Account-Id") }
         if provider == .claude { request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta") }
         return request

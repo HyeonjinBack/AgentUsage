@@ -92,6 +92,19 @@ public enum QuotaError: Error, Equatable, Sendable {
         default: return false
         }
     }
+    /// What to do when re-reading the stored login cannot help by itself.
+    /// AgentMeter never refreshes tokens; only the owning CLI rewrites them.
+    public func recoveryHint(for provider: Provider) -> String? {
+        let command = provider == .codex ? "codex" : "claude"
+        switch self {
+        case .expiredLogin:
+            return "저장된 토큰이 만료돼 다시 읽어도 같은 결과입니다. 터미널에서 \(command)를 한 번 실행해 로그인을 갱신한 뒤 다시 읽기를 누르세요."
+        case .login:
+            return "터미널에서 \(command)를 실행해 구독 계정으로 로그인한 뒤 다시 읽기를 누르세요."
+        default:
+            return nil
+        }
+    }
     public var message: String {
         switch self {
         case .network: return "네트워크 연결을 확인한 뒤 새로고침하세요."

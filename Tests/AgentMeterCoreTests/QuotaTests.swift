@@ -24,6 +24,15 @@ private final class BlockedCredentialLoader: CredentialLoading, @unchecked Senda
         calls += 1; throw QuotaError.keychain(-25308)
     }
 }
+/// Simulates a Keychain prompt the user has not answered yet.
+private final class PromptPendingCredentialLoader: CredentialLoading, @unchecked Sendable {
+    let entered = DispatchSemaphore(value: 0)
+    let answer = DispatchSemaphore(value: 0)
+    func read(provider: Provider, locations: CredentialLocations, allowPrompt: Bool) throws -> OAuthCredential {
+        entered.signal(); answer.wait()
+        throw QuotaError.keychain(-128)
+    }
+}
 final class QuotaTests: XCTestCase {
     func data(_ object: [String: Any]) throws -> Data { try JSONSerialization.data(withJSONObject: object) }
     func codex(_ used: Any = 28) throws -> Data {
@@ -178,5 +187,22 @@ final class QuotaTests: XCTestCase {
         do { _ = try await service.fetch(provider: .claude); XCTFail("No background retry") }
         catch { XCTAssertEqual(error as? QuotaError, .connectionRequired) }
         XCTAssertEqual(loader.calls, 1)
+    }
+    func testPendingKeychainPromptDoesNotBlockOtherProviders() async throws {
+        let loader = PromptPendingCredentialLoader()
+        let service = DirectQuotaService(transport: StubTransport(data: try codex()), credentialLoader: loader)
+        let claude = Task { try await service.fetch(provider: .claude, allowKeychainPrompt: true) }
+        await withCheckedContinuation { c in DispatchQueue.global().async { loader.entered.wait(); c.resume() } }
+        // The Claude prompt is still open; Codex must still complete through the same actor.
+        let codex = try await service.fetch(provider: .codex, credential: OAuthCredential(accessToken: "synthetic", accountID: nil))
+        XCTAssertEqual(codex.windows.count, 2)
+        loader.answer.signal()
+        do { _ = try await claude.value; XCTFail("Expected Keychain cancel") }
+        catch { XCTAssertEqual(error as? QuotaError, .keychain(-128)) }
+    }
+    func testExpiredLoginHintNamesTheOwningCLI() {
+        XCTAssertTrue(QuotaError.expiredLogin.recoveryHint(for: .claude)?.contains("claude") == true)
+        XCTAssertTrue(QuotaError.expiredLogin.recoveryHint(for: .codex)?.contains("codex") == true)
+        XCTAssertNil(QuotaError.network.recoveryHint(for: .claude))
     }
 }

@@ -19,6 +19,8 @@ import AgentMeterCore
     @Published var quotas: [Provider: QuotaSnapshot] = [:]
     @Published var errors: [Provider: QuotaError] = [:]
     @Published private var requests: [Provider: Request] = [:]
+    /// Last explicit credential re-read per provider, shown so a repeated identical error is visibly a new attempt.
+    @Published private(set) var reconnectAttempts: [Provider: Date] = [:]
     @Published private(set) var selectedProviders = Provider.allCases.filter {
         UserDefaults.standard.object(forKey: "trackProvider.\($0.rawValue)") as? Bool ?? true
     }
@@ -32,6 +34,7 @@ import AgentMeterCore
     let systemMonitor = SystemMonitor()
     private var lastFetch: [Provider: Date] = [:]
     var busy: Bool { !requests.isEmpty }
+    func isBusy(_ provider: Provider) -> Bool { requests[provider] != nil }
 
     init() {
         Task { [weak self] in
@@ -65,6 +68,7 @@ import AgentMeterCore
             quotas.removeValue(forKey: provider)
             errors.removeValue(forKey: provider)
             lastFetch.removeValue(forKey: provider)
+            reconnectAttempts.removeValue(forKey: provider)
             clearCachedCredentials(for: provider)
         }
     }
@@ -109,6 +113,7 @@ import AgentMeterCore
         case .success(let snapshot):
             quotas[provider] = snapshot
             errors[provider] = nil
+            reconnectAttempts[provider] = nil
         case .failure(let error):
             // Preserve the actionable result of the last explicit connection.
             if error != .connectionRequired || errors[provider]?.requiresConnection != true {
@@ -123,21 +128,26 @@ import AgentMeterCore
         UserDefaults.standard.set(codexHome, forKey: "codexHome"); UserDefaults.standard.set(claudeHome, forKey: "claudeHome")
         UserDefaults.standard.set(true, forKey: "directEnabled"); enabled = true
         paused = false; quotas = [:]; errors = [:]
+        let attempt = Date()
+        for provider in selectedProviders { reconnectAttempts[provider] = attempt }
         refresh(allowPrompt: true)
     }
     func disconnect() {
         for request in requests.values { request.task.cancel() }
         requests.removeAll()
         lastFetch.removeAll()
-        enabled = false; quotas = [:]; errors = [:]; systemMonitor.clear()
+        enabled = false; quotas = [:]; errors = [:]; reconnectAttempts = [:]; systemMonitor.clear()
         UserDefaults.standard.set(false, forKey: "directEnabled")
         clearCachedCredentials()
     }
-    func connectClaude() {
-        guard enabled, selectedProviders.contains(.claude), requests[.claude] == nil else { return }
-        NSApp.activate(ignoringOtherApps: true)
+    /// Explicitly re-read one provider's stored login (Claude: may show the Keychain prompt).
+    func reconnect(_ provider: Provider) {
+        guard enabled, selectedProviders.contains(provider), requests[provider] == nil else { return }
+        // Bring the app forward so the Keychain authorization window is not hidden behind others.
+        if provider == .claude { NSApp.activate(ignoringOtherApps: true) }
         paused = false
-        refresh(allowPrompt: true, provider: .claude)
+        reconnectAttempts[provider] = Date()
+        refresh(allowPrompt: true, provider: provider)
     }
     func bar(_ provider: Provider, minutes: Int) -> String {
         guard errors[provider] == nil, let snapshot = quotas[provider], now.timeIntervalSince(snapshot.updated) < 600,
@@ -227,10 +237,20 @@ struct QuotaView: View {
             }
             if let error = model.errors[provider] {
                 Text(error.message).font(.caption).foregroundStyle(.orange)
-                if provider == .claude, error.requiresConnection {
-                    Button("Claude 연결 / 인증 다시 읽기") { model.connectClaude() }
-                        .buttonStyle(.bordered).controlSize(.small).disabled(model.busy)
-                        .help("이 버튼을 누를 때만 Claude 키체인 접근을 요청합니다.")
+                if let hint = error.recoveryHint(for: provider) {
+                    Text(hint).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                if error.requiresConnection {
+                    HStack(spacing: 8) {
+                        Button(provider == .claude ? "Claude 연결 / 인증 다시 읽기" : "Codex 인증 다시 읽기") { model.reconnect(provider) }
+                            .buttonStyle(.bordered).controlSize(.small).disabled(model.isBusy(provider))
+                            .help(provider == .claude ? "이 버튼을 누를 때만 Claude 키체인 접근을 요청합니다." : "Codex 로그인 파일을 다시 읽습니다.")
+                        if model.isBusy(provider) {
+                            Text(provider == .claude ? "키체인 허용 창을 확인하세요" : "다시 읽는 중").font(.caption2).foregroundStyle(.secondary)
+                        } else if let attempt = model.reconnectAttempts[provider] {
+                            Text("\(attempt.formatted(date: .omitted, time: .standard)) 다시 읽음").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
         }.padding(14).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
